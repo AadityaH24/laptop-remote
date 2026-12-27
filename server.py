@@ -550,27 +550,70 @@ class Caps:
         self._init_audio()
 
     # -- volume -------------------------------------------------------------
+    # The volume interface belongs to one audio endpoint. Windows changes the
+    # default endpoint whenever the user picks another output (the audio_out
+    # widget, the taskbar flyout) or a device comes and goes (Bluetooth
+    # headphones, an HDMI monitor waking up). So we never hold one interface
+    # for the life of the process: every call checks the current default's id
+    # and re-binds when it has moved.
     def _init_volume(self) -> None:
         try:
-            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-            from comtypes import CLSCTX_ALL
+            from pycaw.pycaw import IMMDeviceEnumerator
+            from pycaw.constants import CLSID_MMDeviceEnumerator
+            import comtypes
 
-            dev = AudioUtilities.GetSpeakers()
-            vol = getattr(dev, "EndpointVolume", None)
-            if vol is None:  # pycaw < 20240210
-                iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-                vol = ctypes.cast(iface, ctypes.POINTER(IAudioEndpointVolume))
-            self._vol = vol
+            self._vol_enum = comtypes.CoCreateInstance(
+                CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER
+            )
+            self._vol_id: str | None = None
+            if self._endpoint() is None:
+                raise RuntimeError("no default playback device")
             self.volume_ok = True
             LOG.info("volume: ready")
         except Exception as exc:  # pragma: no cover
             LOG.warning("volume unavailable: %s", exc)
 
+    def _endpoint(self, rebind: bool = False):
+        """IAudioEndpointVolume for the *current* default playback device."""
+        from pycaw.pycaw import IAudioEndpointVolume
+        from pycaw.constants import EDataFlow, ERole
+        from comtypes import CLSCTX_ALL
+
+        try:
+            dev = self._vol_enum.GetDefaultAudioEndpoint(
+                EDataFlow.eRender.value, ERole.eMultimedia.value
+            )
+        except Exception:
+            # No default endpoint at all (every output unplugged/disabled).
+            self._vol, self._vol_id = None, None
+            return None
+        dev_id = dev.GetId()
+        if rebind or self._vol is None or dev_id != self._vol_id:
+            iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            self._vol = iface.QueryInterface(IAudioEndpointVolume)
+            if self._vol_id is not None and dev_id != self._vol_id:
+                LOG.info("volume: default output changed, re-bound")
+            self._vol_id = dev_id
+        return self._vol
+
+    def _with_endpoint(self, fn):
+        """Run ``fn(endpoint)``; if the endpoint died under us, re-bind once."""
+        vol = self._endpoint()
+        if vol is None:
+            raise RuntimeError("no default playback device")
+        try:
+            return fn(vol)
+        except Exception:
+            vol = self._endpoint(rebind=True)
+            if vol is None:
+                raise
+            return fn(vol)
+
     def volume(self) -> int | None:
         if not self.volume_ok:
             return None
         try:
-            return round(self._vol.GetMasterVolumeLevelScalar() * 100)
+            return round(self._with_endpoint(lambda v: v.GetMasterVolumeLevelScalar()) * 100)
         except Exception:
             LOG.debug("volume read failed", exc_info=True)
             return None
@@ -579,7 +622,7 @@ class Caps:
         if not self.volume_ok:
             return None
         try:
-            return bool(self._vol.GetMute())
+            return bool(self._with_endpoint(lambda v: v.GetMute()))
         except Exception:
             return None
 
@@ -587,12 +630,12 @@ class Caps:
         value = max(0, min(100, int(value)))
         if self.simulate or not self.volume_ok:
             return
-        self._vol.SetMasterVolumeLevelScalar(value / 100.0, None)
+        self._with_endpoint(lambda v: v.SetMasterVolumeLevelScalar(value / 100.0, None))
 
     def set_mute(self, value: bool) -> None:
         if self.simulate or not self.volume_ok:
             return
-        self._vol.SetMute(1 if value else 0, None)
+        self._with_endpoint(lambda v: v.SetMute(1 if value else 0, None))
 
     # -- brightness ---------------------------------------------------------
     def _init_brightness(self) -> None:
