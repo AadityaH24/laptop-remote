@@ -1632,7 +1632,7 @@ def build_app(config: dict, worker: WindowsWorker, auth: Auth, args, base_path: 
         last_snapshot = state
         payload = json.dumps({"type": "state", "state": state})
         dead = []
-        for ws in clients:
+        for ws in list(clients):  # phones come and go while we await
             try:
                 await ws.send_text(payload)
             except Exception:
@@ -2078,9 +2078,14 @@ def build_app(config: dict, worker: WindowsWorker, auth: Auth, args, base_path: 
         await ws.accept()
         clients.add(ws)
         try:
-            await ws.send_text(json.dumps({"type": "state", "state": await snapshot()}))
+            # "ping" tells the page it may send "ping" and expect an answer. State
+            # is only pushed on change, so silence alone cannot mean a dead link.
+            await ws.send_text(
+                json.dumps({"type": "state", "state": await snapshot(), "ping": True})
+            )
             while True:
-                await ws.receive_text()
+                if await ws.receive_text() == "ping":
+                    await ws.send_text('{"type": "pong"}')
         except WebSocketDisconnect:
             pass
         except Exception:
