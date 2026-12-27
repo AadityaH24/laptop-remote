@@ -23,8 +23,11 @@
     widgets: [],
     ws: null,
     retries: 0,
+    retryTimer: 0,
+    canPing: false,
     pollTimer: null,
     dev: false,
+    booted: false,
     dragging: { volume: false, brightness: false },
   };
 
@@ -1254,7 +1257,8 @@
   function unpair() {
     localStorage.removeItem(KEY_TOKEN);
     store.token = "";
-    if (store.ws) { try { store.ws.close(); } catch (_) {} store.ws = null; }
+    dropSocket();
+    inputReset();
     if (store.pollTimer) { clearInterval(store.pollTimer); store.pollTimer = null; }
     $("dot").className = "dot off";
     if (store.dev) { toast("Dev mode: no pairing needed"); connect(); return; }
@@ -1304,7 +1308,34 @@
 
   /* ------------------------------------------------------------- socket */
 
+  // A phone that sleeps or changes network can lose its connection without the
+  // browser ever firing "close", so an open socket is not proof of a live one.
+  // checkLink() asks the server to answer, and replaces the socket if it doesn't.
+  const OPEN_TIMEOUT = 6000;
+  const PONG_TIMEOUT = 3000;
+  const PING_EVERY = 10000;
+  const RETRY_MAX = 2000;
+
+  let openTimer = 0;
+  let pongTimer = 0;
+
+  const retryDelay = (n) => Math.min(RETRY_MAX, 500 * 2 ** (n - 1));
+
+  // Forget the current socket. Its late events are ignored: every handler
+  // checks that it still belongs to store.ws.
+  function dropSocket() {
+    clearTimeout(store.retryTimer);
+    clearTimeout(openTimer);
+    clearTimeout(pongTimer);
+    store.retryTimer = openTimer = pongTimer = 0;
+    store.canPing = false;
+    const ws = store.ws;
+    store.ws = null;
+    if (ws) { try { ws.close(); } catch (_) {} }
+  }
+
   function connect() {
+    dropSocket();
     if (!store.token && !store.dev) { $("pairOverlay").hidden = false; return; }
     const url = new URL("ws", document.baseURI);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1312,31 +1343,71 @@
     let ws;
     try { ws = new WebSocket(url); } catch (e) { schedulePoll(); return; }
     store.ws = ws;
+    openTimer = setTimeout(() => { if (store.ws === ws) linkLost(); }, OPEN_TIMEOUT);
 
     ws.onopen = () => {
+      if (store.ws !== ws) return;
+      clearTimeout(openTimer);
       store.retries = 0;
       $("dot").className = "dot on";
       if (store.pollTimer) { clearInterval(store.pollTimer); store.pollTimer = null; }
     };
     ws.onmessage = (ev) => {
+      if (store.ws !== ws) return;
+      clearTimeout(pongTimer);
+      pongTimer = 0;
       try {
         const msg = JSON.parse(ev.data);
+        if (msg.ping) store.canPing = true;
         if (msg.type === "state") applyState(msg.state);
       } catch (_) {}
     };
     ws.onclose = (ev) => {
-      store.ws = null;
+      if (store.ws !== ws) return;
       if (ev.code === 4401) { unpair(); return; }
-      $("dot").className = "dot off";
-      if (store.retries < 6) {
-        store.retries += 1;
-        setTimeout(connect, Math.min(8000, 500 * 2 ** store.retries));
-      } else {
-        $("dot").className = "dot off";
-        schedulePoll();
-      }
+      linkLost();
     };
     ws.onerror = () => { try { ws.close(); } catch (_) {} };
+  }
+
+  function linkLost() {
+    dropSocket();
+    store.retries += 1;
+    // While polling works it owns the dot; failed retries must not flicker it.
+    if (!store.pollTimer) $("dot").className = "dot off";
+    if (store.retries > 6) schedulePoll();
+    // Hidden pages wait: becoming visible reconnects at once.
+    if (document.visibilityState === "hidden") return;
+    store.retryTimer = setTimeout(connect, retryDelay(store.retries));
+  }
+
+  function checkLink() {
+    if (document.visibilityState === "hidden") return;
+    if (!store.token && !store.dev) return;
+    const ws = store.ws;
+    if (!ws) return;
+    // canPing is announced by the server, so an older one is left alone.
+    if (ws.readyState !== WebSocket.OPEN || !store.canPing || pongTimer) return;
+    pongTimer = setTimeout(() => {
+      if (store.ws !== ws) return;
+      $("dot").className = "dot off";
+      store.retries = 0;
+      connect();
+      // The touchpad socket shares the same dead network path.
+      inputReset();
+      inputConnect();
+    }, PONG_TIMEOUT);
+    try { ws.send("ping"); } catch (_) {}
+  }
+
+  // The phone was unlocked or its network changed: don't sit out a retry delay.
+  function wakeLink() {
+    if (document.visibilityState === "hidden") return;
+    if (!store.token && !store.dev) return;
+    if (store.ws) { checkLink(); return; }
+    if (!store.booted) return;
+    store.retries = 0;
+    connect();
   }
 
   function schedulePoll() {
@@ -1377,8 +1448,16 @@
     if (store.token) url.searchParams.set("token", store.token);
     let ws;
     try { ws = new WebSocket(url); } catch (_) { return; }
+    clearTimeout(input.timer);
     input.ws = ws;
-    ws.onopen = () => { input.open = true; input.retry = 0; };
+    // Closing a socket that never opened fires onclose, which retries.
+    input.timer = setTimeout(() => { try { ws.close(); } catch (_) {} }, OPEN_TIMEOUT);
+    ws.onopen = () => {
+      if (input.ws !== ws) return;
+      clearTimeout(input.timer);
+      input.open = true;
+      input.retry = 0;
+    };
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
@@ -1386,13 +1465,14 @@
       } catch (_) {}
     };
     ws.onclose = (ev) => {
-      const was = input.ws;
+      if (input.ws !== ws) return;
+      clearTimeout(input.timer);
       input.open = false;
-      if (input.ws === was) input.ws = null;
+      input.ws = null;
       if (ev.code === 4401) { unpair(); return; }
       if (input.want > 0) {
         input.retry += 1;
-        input.timer = setTimeout(inputConnect, Math.min(4000, 300 * 2 ** input.retry));
+        input.timer = setTimeout(inputConnect, retryDelay(input.retry));
       }
     };
     ws.onerror = () => { try { ws.close(); } catch (_) {} };
@@ -1406,6 +1486,10 @@
   function inputRelease() {
     input.want = Math.max(0, input.want - 1);
     if (input.want > 0) return;
+    inputReset();
+  }
+
+  function inputReset() {
     clearTimeout(input.timer);
     input.timer = 0;
     input.retry = 0;
@@ -1532,17 +1616,18 @@
       return;
     }
     const ok = await loadLayout();
+    store.booted = true;
     if (ok !== false) connect();
   }
 
   boot();
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && !store.ws && (store.token || store.dev)) {
-      store.retries = 0;
-      connect();
-    }
-  });
+  document.addEventListener("visibilitychange", wakeLink);
+  window.addEventListener("online", wakeLink);
+  if (navigator.connection && navigator.connection.addEventListener) {
+    navigator.connection.addEventListener("change", wakeLink);
+  }
+  setInterval(checkLink, PING_EVERY);
 
   if ("serviceWorker" in navigator && location.protocol === "https:") {
     navigator.serviceWorker.register("sw.js").catch(() => {});

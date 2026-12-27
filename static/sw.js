@@ -3,11 +3,11 @@
    base path (e.g. /laptop-remote/). */
 const SCOPE = self.registration.scope;
 const BASE = new URL(SCOPE).pathname;
-const SHELL = "lr-shell-v12";
+const SHELL = "lr-shell-v14";
 const ASSETS = [
   SCOPE,
-  SCOPE + "static/style.css?v=12",
-  SCOPE + "static/app.js?v=12",
+  SCOPE + "static/style.css?v=14",
+  SCOPE + "static/app.js?v=14",
   SCOPE + "static/icon.svg",
 ];
 
